@@ -2,10 +2,22 @@
     "run": {
         "count": 10
     },
+    "email_provider": "duckmail",
     "duckmail_api_base": "https://api.duckmail.sbs",
     "duckmail_bearer": "<your_duckmail_bearer_token>",
+    "accounts_file": "accounts.txt",
+    "accounts_state_file": "accounts_state.json",
     "proxy": "",
     "browser_proxy": "",
+    "browser_proxy_file": "proxies.txt",
+    "browser_proxy_mode": "random",
+    "browser_proxy_remove_bad": true,
+    "proxy_check": {
+        "enabled": true,
+        "url": "https://api.ipify.org?format=json",
+        "timeout": 12,
+        "max_attempts": 8
+    },
     "api": {
         "endpoint": "",
         "token": "",

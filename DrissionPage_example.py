@@ -2,22 +2,31 @@ from DrissionPage import Chromium, ChromiumOptions
 from DrissionPage.errors import PageDisconnectedError
 import argparse
 import shutil
+import socket
 import tempfile
 import datetime
 import logging
 import time
 import os
 import secrets
+import signal
 import sys
 
-from email_register import get_email_and_token, get_oai_code
+from email_register import get_email_and_token, get_oai_code, mark_email_used
+from proxy_pool import (
+    choose_working_proxy,
+    is_proxy_working,
+    load_proxy_pool_from_config,
+    mask_proxy_url,
+)
+from proxy_auth_forwarder import start_proxy_auth_forwarder
 
 
 def setup_run_logger() -> logging.Logger:
     log_dir = os.path.join(os.path.dirname(__file__), "logs")
     os.makedirs(log_dir, exist_ok=True)
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_path = os.path.join(log_dir, f"run_{ts}.log")
+    log_path = os.path.join(log_dir, f"run_{ts}_p{os.getpid()}.log")
 
     logger = logging.getLogger("grok_register")
     logger.setLevel(logging.INFO)
@@ -90,21 +99,6 @@ co.set_argument("--disable-gpu")
 co.set_argument("--disable-dev-shm-usage")
 co.set_argument("--disable-software-rasterizer")
 
-# 从 config.json 读取代理配置给浏览器
-_browser_proxy = ""
-try:
-    import json as _json_mod
-    _cfg_path = os.path.join(os.path.dirname(__file__), "config.json")
-    if os.path.isfile(_cfg_path):
-        with open(_cfg_path, "r") as _f:
-            _cfg = _json_mod.load(_f)
-        _browser_proxy = str(_cfg.get("browser_proxy", "") or _cfg.get("proxy", "") or "")
-except Exception:
-    pass
-if _browser_proxy:
-    co.set_proxy(_browser_proxy)
-    print(f"[*] 浏览器代理: {_browser_proxy}")
-
 # Linux 服务器自动检测 chromium 路径
 import platform
 import shutil
@@ -120,6 +114,10 @@ if platform.system() == "Linux":
                 co.set_browser_path(_candidate)
                 break
     # user_data_path 在 start_browser() 每轮动态设置，此处不固定
+elif platform.system() == "Darwin":
+    _mac_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if os.path.isfile(_mac_chrome):
+        co.set_browser_path(_mac_chrome)
 
 co.set_timeouts(base=1)
 
@@ -127,22 +125,100 @@ co.set_timeouts(base=1)
 EXTENSION_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "turnstilePatch"))
 co.add_extension(EXTENSION_PATH)
 
+BASE_DIR = os.path.dirname(__file__)
+CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+
+
+def load_app_config() -> dict:
+    try:
+        import json as json_mod
+        if os.path.isfile(CONFIG_PATH):
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                return json_mod.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+_app_config = load_app_config()
+_proxy_pool = load_proxy_pool_from_config(_app_config, BASE_DIR)
+_proxy_check_conf = _app_config.get("proxy_check", {})
+if not isinstance(_proxy_check_conf, dict):
+    _proxy_check_conf = {}
+_proxy_check_enabled = bool(_proxy_check_conf.get("enabled", _app_config.get("browser_proxy_check", True)))
+_proxy_check_url = str(_proxy_check_conf.get("url", _app_config.get("browser_proxy_check_url", "")) or "").strip()
+_proxy_check_timeout = int(_proxy_check_conf.get("timeout", _app_config.get("browser_proxy_check_timeout", 12)) or 12)
+_proxy_check_attempts = int(_proxy_check_conf.get("max_attempts", _app_config.get("browser_proxy_check_attempts", 8)) or 8)
+
 _chrome_temp_dir: str = ""
 browser = None
 page = None
+_proxy_forwarder = None
+_active_browser_proxy = ""
 
 SIGNUP_URL = "https://accounts.x.ai/sign-up?redirect=grok-com"
 
 _sso_dir = os.path.join(os.path.dirname(__file__), "sso")
 _sso_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-DEFAULT_SSO_FILE = os.path.join(_sso_dir, f"sso_{_sso_ts}.txt")
+DEFAULT_SSO_FILE = os.path.join(_sso_dir, f"sso_{_sso_ts}_p{os.getpid()}.txt")
+
+
+def find_free_local_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class RoundTimeout(Exception):
+    pass
+
+
+def _round_alarm_handler(signum, frame):
+    raise RoundTimeout("round exceeded hard timeout")
+
+
+def stop_proxy_forwarder():
+    global _proxy_forwarder
+    if _proxy_forwarder is not None:
+        try:
+            _proxy_forwarder.stop()
+        except Exception:
+            pass
+    _proxy_forwarder = None
+
+
+def select_browser_proxy() -> str:
+    if not _proxy_pool.proxies:
+        return ""
+
+    if not _proxy_check_enabled:
+        return _proxy_pool.choose()
+
+    check_url = _proxy_check_url or None
+
+    def checker(proxy_url: str) -> bool:
+        kwargs = {"timeout": _proxy_check_timeout}
+        if check_url:
+            kwargs["check_url"] = check_url
+        return is_proxy_working(proxy_url, **kwargs)
+
+    return choose_working_proxy(_proxy_pool, checker=checker, max_attempts=_proxy_check_attempts)
 
 
 def start_browser():
     # 每轮从全新浏览器开始，使用独立临时 profile 目录避免 Cookie/Session 复用。
-    global browser, page, _chrome_temp_dir
+    global browser, page, _chrome_temp_dir, _proxy_forwarder, _active_browser_proxy
+    stop_proxy_forwarder()
+    _active_browser_proxy = select_browser_proxy()
+    if _active_browser_proxy:
+        _proxy_forwarder = start_proxy_auth_forwarder(_active_browser_proxy)
+        effective_browser_proxy = _proxy_forwarder.proxy_url if _proxy_forwarder else _active_browser_proxy
+        co.set_proxy(effective_browser_proxy)
+        print(f"[*] 浏览器代理: {effective_browser_proxy} -> {mask_proxy_url(_active_browser_proxy)}")
+
     _chrome_temp_dir = tempfile.mkdtemp(prefix="chrome_run_")
     co.set_user_data_path(_chrome_temp_dir)
+    co.set_local_port(find_free_local_port())
     browser = Chromium(co)
     tabs = browser.get_tabs()
     page = tabs[-1] if tabs else browser.new_tab()
@@ -162,22 +238,13 @@ def stop_browser():
     if _chrome_temp_dir and os.path.isdir(_chrome_temp_dir):
         shutil.rmtree(_chrome_temp_dir, ignore_errors=True)
     _chrome_temp_dir = ""
+    stop_proxy_forwarder()
 
 
 def restart_browser():
-    # 清除 cookie/storage 代替完整重启，节省 Chrome 冷启动时间。
-    global browser, page
-    if browser is None:
-        start_browser()
-        return
-    try:
-        tabs = browser.get_tabs()
-        page = tabs[-1] if tabs else browser.new_tab()
-        page.run_js("window.localStorage.clear(); window.sessionStorage.clear();")
-        page.clear_cache(session_storage=True, cookies=True)
-    except Exception:
-        stop_browser()
-        start_browser()
+    # 代理池模式下必须完整重启 Chrome，才能让新一轮使用新的上游代理。
+    stop_browser()
+    start_browser()
 
 
 def refresh_active_page():
@@ -230,10 +297,30 @@ return !!(givenInput && familyInput && passwordInput);
 
 
 def click_email_signup_button(timeout=10):
-    # 页面打开后，自动点击“使用邮箱注册”按钮。
+    # 页面打开后，自动点击“使用邮箱注册”按钮；若已在邮箱表单页则直接继续。
     deadline = time.time() + timeout
     while time.time() < deadline:
         clicked = page.run_js(r"""
+function isVisible(node) {
+    if (!node) {
+        return false;
+    }
+    const style = window.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+    }
+    const rect = node.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+}
+
+const emailInput = Array.from(document.querySelectorAll('input[data-testid="email"], input[name="email"], input[type="email"], input[autocomplete="email"]')).find((node) => {
+    return isVisible(node) && !node.disabled && !node.readOnly;
+}) || null;
+
+if (emailInput) {
+    return 'already-email-form';
+}
+
 const candidates = Array.from(document.querySelectorAll('button, a, [role="button"]'));
 const target = candidates.find((node) => {
     const text = (node.innerText || node.textContent || '').replace(/\s+/g, '').toLowerCase();
@@ -245,14 +332,30 @@ if (!target) {
 }
 
 target.click();
-return true;
+return 'clicked';
         """)
 
-        if clicked:
+        if clicked in ('clicked', 'already-email-form'):
             return True
 
         time.sleep(0.5)
 
+    debug_dir = os.path.join(os.path.dirname(__file__), "logs")
+    os.makedirs(debug_dir, exist_ok=True)
+    debug_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    try:
+        debug_text = "\n".join(
+            [
+                f"url={getattr(page, 'url', '')}",
+                f"title={getattr(page, 'title', '')}",
+                str(getattr(page, "html", ""))[:5000],
+            ]
+        )
+        with open(os.path.join(debug_dir, f"signup_debug_{debug_ts}.html"), "w", encoding="utf-8") as f:
+            f.write(debug_text)
+        page.get_screenshot(path=debug_dir, name=f"signup_debug_{debug_ts}.png")
+    except Exception as e:
+        print(f"[Warn] 保存注册页调试信息失败: {e}")
     raise Exception('未找到“使用邮箱注册”按钮')
 
 
@@ -1147,6 +1250,7 @@ def run_single_registration(output_path=DEFAULT_SSO_FILE, extract_numbers=False)
     profile = fill_profile_and_submit()
     sso_value = wait_for_sso_cookie()
     append_sso_to_txt(sso_value, output_path)
+    mark_email_used(email)
 
     if extract_numbers:
         extract_visible_numbers()
@@ -1196,7 +1300,11 @@ def main():
     parser.add_argument("--count", type=int, default=config_count, help=f"执行轮数，0 表示无限循环（默认读取 config.json run.count，当前 {config_count}）")
     parser.add_argument("--output", default=DEFAULT_SSO_FILE, help="sso 输出 txt 路径")
     parser.add_argument("--extract-numbers", action="store_true", help="注册完成后额外提取页面数字文本")
+    parser.add_argument("--round-timeout", type=int, default=300, help="单轮硬超时秒数，超时后判失败并重启浏览器（默认 300s，0 关闭）")
     args = parser.parse_args()
+
+    if args.round_timeout > 0:
+        signal.signal(signal.SIGALRM, _round_alarm_handler)
 
     current_round = 0
     collected_sso: list = []
@@ -1211,21 +1319,29 @@ def main():
             round_succeeded = False
 
             try:
+                if args.round_timeout > 0:
+                    signal.alarm(args.round_timeout)
                 result = run_single_registration(args.output, extract_numbers=args.extract_numbers)
                 collected_sso.append(result["sso"])
                 round_succeeded = True
             except KeyboardInterrupt:
                 print("\n[Info] 收到中断信号，停止后续轮次。")
                 break
+            except RoundTimeout:
+                print(f"[Error] 第 {current_round} 轮超时 ({args.round_timeout}s)，强制进入下一轮。")
             except Exception as error:
                 print(f"[Error] 第 {current_round} 轮失败: {error}")
             finally:
+                if args.round_timeout > 0:
+                    signal.alarm(0)
                 restart_browser()
 
             if args.count == 0 or current_round < args.count:
                 time.sleep(2)
 
     finally:
+        if _proxy_forwarder is not None:
+            _proxy_forwarder.stop()
         if collected_sso:
             print(f"\n[*] 注册完成，推送 {len(collected_sso)} 个 token 到 API...")
             push_sso_to_api(collected_sso)
