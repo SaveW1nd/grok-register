@@ -141,6 +141,11 @@ def load_app_config() -> dict:
 
 
 _app_config = load_app_config()
+# 无头模式：必须用 Chrome 新版 headless，否则 turnstilePatch 扩展不会加载。
+if bool(_app_config.get("headless", False)):
+    co.set_argument("--headless=new")
+    co.set_argument("--window-size=1280,800")
+    print("[*] 已启用无头模式 (--headless=new)")
 _proxy_pool = load_proxy_pool_from_config(_app_config, BASE_DIR)
 _proxy_check_conf = _app_config.get("proxy_check", {})
 if not isinstance(_proxy_check_conf, dict):
@@ -797,10 +802,27 @@ Object.defineProperty(MouseEvent.prototype, 'screenY', { value: screenY });
     raise Exception("failed to solve turnstile")
 
 
+_GIVEN_NAMES = [
+    "James", "Michael", "Robert", "David", "William", "Richard", "Joseph", "Thomas",
+    "Charles", "Daniel", "Matthew", "Anthony", "Mark", "Steven", "Andrew", "Joshua",
+    "Mary", "Patricia", "Jennifer", "Linda", "Elizabeth", "Barbara", "Susan", "Jessica",
+    "Sarah", "Karen", "Nancy", "Lisa", "Emily", "Olivia", "Emma", "Sophia",
+    "Ethan", "Liam", "Noah", "Lucas", "Henry", "Owen", "Caleb", "Nathan",
+    "Grace", "Chloe", "Hannah", "Zoe", "Lily", "Ava", "Mia", "Ella",
+]
+_FAMILY_NAMES = [
+    "Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis",
+    "Rodriguez", "Martinez", "Wilson", "Anderson", "Taylor", "Thomas", "Moore", "Jackson",
+    "Martin", "Lee", "Thompson", "White", "Harris", "Clark", "Lewis", "Walker",
+    "Hall", "Allen", "Young", "King", "Wright", "Scott", "Green", "Baker",
+    "Adams", "Nelson", "Carter", "Mitchell", "Roberts", "Turner", "Phillips", "Campbell",
+]
+
+
 def build_profile():
-    # 生成一组可重复使用的注册资料，密码至少包含大小写、数字和特殊字符。
-    given_name = "Neo"
-    family_name = "Lin"
+    # 生成一组随机注册资料：姓名从常见英文名池随机选取，密码至少包含大小写、数字和特殊字符。
+    given_name = secrets.choice(_GIVEN_NAMES)
+    family_name = secrets.choice(_FAMILY_NAMES)
     password = "N" + secrets.token_hex(4) + "!a7#" + secrets.token_urlsafe(6)
     return given_name, family_name, password
 

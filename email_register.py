@@ -36,6 +36,7 @@ if _config_path.exists():
 
 DUCKMAIL_API_BASE = str(_conf.get("duckmail_api_base", "https://api.duckmail.sbs"))
 DUCKMAIL_BEARER = str(_conf.get("duckmail_bearer", ""))
+DUCKMAIL_DOMAIN = str(_conf.get("duckmail_domain", "duckmail.sbs")).strip() or "duckmail.sbs"
 PROXY = str(_conf.get("proxy", ""))
 EMAIL_PROVIDER = str(_conf.get("email_provider", "duckmail")).strip().lower() or "duckmail"
 
@@ -115,7 +116,7 @@ def get_email_and_token() -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def get_oai_code(dev_token: str, email: str, timeout: int = 30) -> Optional[str]:
+def get_oai_code(dev_token: str, email: str, timeout: int = 180) -> Optional[str]:
     """
     轮询邮箱获取 OTP 验证码。
     供 DrissionPage_example.py 调用。
@@ -693,7 +694,7 @@ def create_temp_email() -> Tuple[str, str, str]:
     chars = string.ascii_lowercase + string.digits
     length = random.randint(8, 13)
     email_local = "".join(random.choice(chars) for _ in range(length))
-    email = f"{email_local}@duckmail.sbs"
+    email = f"{email_local}@{DUCKMAIL_DOMAIN}"
     password = _generate_password()
 
     api_base = DUCKMAIL_API_BASE.rstrip("/")
