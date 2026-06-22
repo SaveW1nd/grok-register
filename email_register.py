@@ -37,6 +37,8 @@ if _config_path.exists():
 DUCKMAIL_API_BASE = str(_conf.get("duckmail_api_base", "https://api.duckmail.sbs"))
 DUCKMAIL_BEARER = str(_conf.get("duckmail_bearer", ""))
 DUCKMAIL_DOMAIN = str(_conf.get("duckmail_domain", "duckmail.sbs")).strip() or "duckmail.sbs"
+# 某些机房 IP 读 Microsoft Graph 收件箱会被拒(HTTP 401)，但 IMAP 仍可用；置 true 直接走 IMAP。
+OUTLOOK_USE_IMAP = bool(_conf.get("outlook_use_imap", False))
 PROXY = str(_conf.get("proxy", ""))
 EMAIL_PROVIDER = str(_conf.get("email_provider", "duckmail")).strip().lower() or "duckmail"
 
@@ -602,6 +604,9 @@ def wait_for_outlook_imap_verification_code(account: Dict[str, str], timeout: in
 
 
 def wait_for_outlook_verification_code(account: Dict[str, str], timeout: int = 120) -> Optional[str]:
+    if OUTLOOK_USE_IMAP:
+        return wait_for_outlook_imap_verification_code(account, timeout=timeout)
+
     start_ts = time.time()
     deadline = start_ts + timeout
     try:
@@ -611,6 +616,7 @@ def wait_for_outlook_verification_code(account: Dict[str, str], timeout: int = 1
         return wait_for_outlook_imap_verification_code(account, timeout=timeout)
 
     last_error: Optional[Exception] = None
+    graph_read_failures = 0
 
     while time.time() < deadline:
         try:
@@ -624,6 +630,12 @@ def wait_for_outlook_verification_code(account: Dict[str, str], timeout: int = 1
                     return code
         except Exception as e:
             last_error = e
+            # Graph 读取持续失败(如机房 IP 被拒 401)，自动回退到 IMAP。
+            graph_read_failures += 1
+            if graph_read_failures >= 2:
+                print(f"[Warn] Microsoft Graph 收件箱读取持续失败，改用 Outlook IMAP: {e}")
+                remaining = max(15, int(deadline - time.time()))
+                return wait_for_outlook_imap_verification_code(account, timeout=remaining)
         time.sleep(3)
 
     if last_error:
